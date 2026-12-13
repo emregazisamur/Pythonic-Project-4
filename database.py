@@ -15,9 +15,12 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from turtle import pd
 import psycopg
 from psycopg.types.json import Jsonb
 from models import Alert, FxRate, Game, PriceSnapshot, SaleEvent, Store, User, WishlistItem
+from typing import TYPE_CHECKING
+if TYPE_CHECKING: import pandas as pd
 
 
 def get_database_url(env_var: str = "DATABASE_URL") -> str:
@@ -204,6 +207,38 @@ class GameTrackerRepository(ABC):
     def record_alert_if_new(self, alert: Alert) -> Alert | None:
         """
         Purpose: Atomically inserts an alert; returns None if (user_id, rule_type, snapshot_id) already exists.
+        """
+        ...
+
+    @abstractmethod
+    def save_cleaned_catalog_batch(self, clean_df: "pd.DataFrame") -> int:
+        """
+        Purpose: Bulk-upserts cleaned game records into 'cleaned_game_catalog' inside a single transaction.
+        Args:
+            clean_df (pd.DataFrame): Cleaned DataFrame produced by cleaning.py.
+        Returns:
+            int: Number of upserted rows.
+        """
+        ...
+
+    @abstractmethod
+    def save_quarantined_batch(self, quarantine_df: "pd.DataFrame") -> int:
+        """
+        Purpose: Persists quarantined dirty records with their failure reasons as JSONB in 'quarantined_records'.
+        Args:
+            quarantine_df (pd.DataFrame): Quarantined DataFrame produced by cleaning.py.
+        Returns:
+            int: Number of inserted quarantine rows.
+        """
+        ...
+
+    @abstractmethod
+    def get_pipeline_db_metrics(self) -> dict[str, int]:
+        """
+        Purpose: Queries PostgreSQL table row counts for display in the web dashboard and Bonus Pipeline Explorer page.
+        Args: None.
+        Returns:
+            dict[str, int]: Row counts per table.
         """
         ...
 
@@ -476,6 +511,36 @@ class PostgresRepository(GameTrackerRepository):
             return None
         return replace(alert, id=row[0])
     
+    def save_cleaned_catalog_batch(self, clean_df: "pd.DataFrame") -> int:
+        """
+        Purpose: Bulk-upserts cleaned game records into 'cleaned_game_catalog' inside a single PostgreSQL transaction.
+        Args:
+            clean_df (pd.DataFrame): Cleaned DataFrame produced by cleaning.py.
+        Returns:
+            int: Number of upserted rows.
+        """
+        ...
+
+    def save_quarantined_batch(self, quarantine_df: "pd.DataFrame") -> int:
+        """
+        Purpose: Persists quarantined dirty records with their failure reasons as JSONB in 'quarantined_records'.
+        Args:
+            quarantine_df (pd.DataFrame): Quarantined DataFrame produced by cleaning.py.
+        Returns:
+            int: Number of inserted quarantine rows.
+        """
+        ...
+
+    def get_pipeline_db_metrics(self) -> dict[str, int]:
+        """
+        Purpose: Queries PostgreSQL table row counts (cleaned_game_catalog, quarantined_records, games, price_snapshots, alerts)
+        for display in the web dashboard and Bonus Pipeline Explorer page.
+        Args: None.
+        Returns:
+            dict[str, int]: Row counts per table.
+        """
+        ...
+    
 
 class InMemoryRepository(GameTrackerRepository):
     """
@@ -647,3 +712,35 @@ class InMemoryRepository(GameTrackerRepository):
         saved = replace(alert, id=next(self._ids["alert"]))
         self._alerts[key] = saved
         return saved
+    
+    def save_cleaned_catalog_batch(self, clean_df: "pd.DataFrame") -> int:
+        """
+        Purpose: Bulk-upserts cleaned game records into 'cleaned_game_catalog' inside a single PostgreSQL transaction.
+        Args:
+            clean_df (pd.DataFrame): Cleaned DataFrame produced by cleaning.py.
+        Returns:
+            int: Number of upserted rows.
+            """
+        ...
+
+
+    def save_quarantined_batch(self, quarantine_df: "pd.DataFrame") -> int:
+        """
+        Purpose: Persists quarantined dirty records with their failure reasons as JSONB in 'quarantined_records'.
+        Args:
+            quarantine_df (pd.DataFrame): Quarantined DataFrame produced by cleaning.py.
+        Returns:
+            int: Number of inserted quarantine rows.
+        """
+        ...
+
+
+    def get_pipeline_db_metrics(self) -> dict[str, int]:
+        """
+        Purpose: Queries PostgreSQL table row counts (cleaned_game_catalog, quarantined_records, games, price_snapshots, alerts)
+        for display in the web dashboard and Bonus Pipeline Explorer page.
+        Args: None.
+        Returns:
+            dict[str, int]: Row counts per table.
+        """
+        ...

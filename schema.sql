@@ -87,3 +87,39 @@ CREATE OR REPLACE VIEW latest_store_prices AS
 SELECT DISTINCT ON (game_id, store_id) *
 FROM price_snapshots
 ORDER BY game_id, store_id, fetched_at DESC;
+
+-- Project 4 additions: cleaned catalog analytics & quarantined dirty rows
+
+CREATE TABLE IF NOT EXISTS cleaned_game_catalog (
+    steam_app_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    release_date DATE,
+    needs_date_review BOOLEAN NOT NULL DEFAULT FALSE,
+    price_usd NUMERIC(10, 2) CHECK (price_usd IS NULL OR price_usd >= 0),
+    is_free_to_play BOOLEAN NOT NULL DEFAULT FALSE,
+    positive_reviews INTEGER CHECK (positive_reviews IS NULL OR positive_reviews >= 0),
+    negative_reviews INTEGER CHECK (negative_reviews IS NULL OR negative_reviews >= 0),
+    positive_ratio NUMERIC(5, 4) CHECK (positive_ratio IS NULL OR (positive_ratio >= 0 AND positive_ratio <= 1)),
+    avg_playtime_minutes NUMERIC(10, 2) CHECK (avg_playtime_minutes IS NULL OR avg_playtime_minutes >= 0),
+    primary_genre TEXT NOT NULL,
+    language_count INTEGER NOT NULL DEFAULT 0 CHECK (language_count >= 0),
+    has_turkish_support BOOLEAN NOT NULL DEFAULT FALSE,
+    platform_summary TEXT NOT NULL,
+    developer_name TEXT,
+    ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS quarantined_records (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    raw_row_index INTEGER NOT NULL,
+    steam_app_id TEXT,
+    quarantine_reason TEXT NOT NULL,
+    raw_payload JSONB NOT NULL,
+    quarantined_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_cleaned_catalog_genre
+    ON cleaned_game_catalog (primary_genre);
+
+CREATE INDEX IF NOT EXISTS idx_cleaned_catalog_release_date
+    ON cleaned_game_catalog (release_date);

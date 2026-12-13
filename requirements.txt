@@ -3,3 +3,7 @@ python-dotenv
 requests
 beautifulsoup4
 pytest
+pandas>=2.2.0
+pyarrow>=15.0.0
+matplotlib>=3.8.0
+streamlit>=1.35.0
