@@ -4,8 +4,9 @@ __pycache__/
 *.pyc
 .pytest_cache/
 data/raw/
-data/processed/*.parquet
-# Generated chart outputs and large raw dataset
 outputs/
 data/raw/*.csv
 .vs/
+data/processed/
+*.csv
+*.parquet
