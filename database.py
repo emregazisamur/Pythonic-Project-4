@@ -15,7 +15,6 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from turtle import pd
 import psycopg
 from psycopg.types.json import Jsonb
 from models import Alert, FxRate, Game, PriceSnapshot, SaleEvent, Store, User, WishlistItem
@@ -78,6 +77,108 @@ def export_sql_backup(dsn: str, output_path: Path) -> Path:
     if result.returncode != 0:
         raise RuntimeError(f"pg_dump failed (exit code {result.returncode}): {result.stderr.strip()}")
     return output_path
+
+# ---------------------------------------------------------------------------
+# Project 4: turning cleaned / quarantined DataFrames into rows for the database
+# ---------------------------------------------------------------------------
+
+# cleaned_game_catalog column -> names it may have in the DataFrame (first match wins).
+_CATALOG_SOURCES: dict[str, list[str]] = {
+    "steam_app_id": ["steam_app_id", "AppID", "appid"],
+    "title": ["title", "Name", "name"],
+    "release_date": ["release_date", "Release date"],
+    "needs_date_review": ["needs_date_review"],
+    "price_usd": ["price_usd", "Price"],
+    "is_free_to_play": ["is_free_to_play"],
+    "positive_reviews": ["positive_reviews", "Positive"],
+    "negative_reviews": ["negative_reviews", "Negative"],
+    "positive_ratio": ["positive_ratio"],
+    "avg_playtime_minutes": ["avg_playtime_minutes", "Average playtime forever"],
+    "primary_genre": ["primary_genre"],
+    "language_count": ["language_count"],
+    "has_turkish_support": ["has_turkish_support"],
+    "platform_summary": ["platform_summary"],
+    "developer_name": ["developer_name", "Developers", "Developer"],
+}
+_CATALOG_COLUMNS = tuple(_CATALOG_SOURCES)
+_PIPELINE_TABLES = ("cleaned_game_catalog", "quarantined_records", "games", "price_snapshots", "alerts")
+
+
+def _catalog_rows(clean_df: "pd.DataFrame") -> list[list[object]]:
+    """
+    Converts a cleaned DataFrame into plain Python rows in _CATALOG_COLUMNS order (fully vectorized).
+    Missing values become None; numpy / pandas scalar types become plain int, float, bool, str and date.
+    Only steam_app_id and title are required; other missing columns get the table defaults.
+    """
+    import pandas as pd
+
+    def pick(name: str):
+        for candidate in _CATALOG_SOURCES[name]:
+            if candidate in clean_df.columns:
+                return clean_df[candidate]
+        return None
+
+    def column(name: str, default: object):
+        found = pick(name)
+        return found if found is not None else pd.Series(default, index=clean_df.index)
+
+    for required in ("steam_app_id", "title"):
+        if pick(required) is None:
+            raise KeyError(f"clean_df needs a column for {required!r}; tried {_CATALOG_SOURCES[required]}")
+
+    nan = float("nan")
+    out = pd.DataFrame(index=clean_df.index)
+    out["steam_app_id"] = pick("steam_app_id").astype("string")
+    out["title"] = pick("title").astype("string")
+    out["release_date"] = pd.to_datetime(column("release_date", pd.NaT), errors="coerce").dt.date
+    out["needs_date_review"] = column("needs_date_review", False).astype("boolean").fillna(False)
+    out["price_usd"] = pd.to_numeric(column("price_usd", nan), errors="coerce").astype("Float64")
+    out["is_free_to_play"] = column("is_free_to_play", False).astype("boolean").fillna(False)
+    out["positive_reviews"] = pd.to_numeric(column("positive_reviews", nan), errors="coerce").round().astype("Int64")
+    out["negative_reviews"] = pd.to_numeric(column("negative_reviews", nan), errors="coerce").round().astype("Int64")
+    out["positive_ratio"] = pd.to_numeric(column("positive_ratio", nan), errors="coerce").astype("Float64")
+    out["avg_playtime_minutes"] = pd.to_numeric(column("avg_playtime_minutes", nan), errors="coerce").astype("Float64")
+    out["primary_genre"] = column("primary_genre", "unknown").astype("string").fillna("unknown")
+    out["language_count"] = pd.to_numeric(column("language_count", 0), errors="coerce").round().astype("Int64").fillna(0)
+    out["has_turkish_support"] = column("has_turkish_support", False).astype("boolean").fillna(False)
+    out["platform_summary"] = column("platform_summary", "unknown").astype("string").fillna("unknown")
+    out["developer_name"] = column("developer_name", None).astype("string")
+
+    typed = out[list(_CATALOG_COLUMNS)]
+    return typed.astype(object).where(typed.notna(), None).to_numpy().tolist()
+
+
+def _quarantine_rows(quarantine_df: "pd.DataFrame") -> list[tuple[int, str | None, str, dict]]:
+    """
+    Converts a quarantine DataFrame into (raw_row_index, steam_app_id, reason, payload) tuples.
+    The payload is the whole original row as a JSON-compatible dict (NaN / NaT become null).
+    """
+    import json
+    import pandas as pd
+
+    if quarantine_df.empty:
+        return []
+    frame = quarantine_df
+    if "raw_row_index" in frame.columns:
+        indexes = pd.to_numeric(frame["raw_row_index"]).astype("int64").tolist()
+    elif pd.api.types.is_integer_dtype(frame.index):
+        indexes = frame.index.astype("int64").tolist()  # quarantined rows keep their original CSV row number
+    else:
+        indexes = list(range(len(frame)))
+    id_column = next((c for c in ("steam_app_id", "AppID", "appid") if c in frame.columns), None)
+    ids = frame[id_column].astype("string") if id_column else pd.Series(pd.NA, index=frame.index, dtype="string")
+    reasons = (frame["quarantine_reason"].astype("string") if "quarantine_reason" in frame.columns
+               else pd.Series(pd.NA, index=frame.index, dtype="string")).fillna("unspecified")
+    payloads = json.loads(
+        frame.drop(columns=["quarantine_reason"], errors="ignore")
+        .to_json(orient="records", date_format="iso", default_handler=str)
+    )
+    return list(zip(
+        indexes,
+        ids.astype(object).where(ids.notna(), None).tolist(),
+        reasons.tolist(),
+        payloads,
+    ))
 
 
 class GameTrackerRepository(ABC):
@@ -570,6 +671,8 @@ class InMemoryRepository(GameTrackerRepository):
             name: itertools.count(1)
             for name in ("user", "game", "snapshot", "fx_rate", "sale_event", "alert")
         }
+        self._catalog: dict[str, dict[str, object]] = {}
+        self._quarantine: dict[tuple[int, str], dict[str, object]] = {}
 
     # Implements all abstract methods from GameTrackerRepository using in-memory structures.
     # Behaviour mirrors schema.sql (UNIQUE keys, foreign keys) so rule tests match PostgreSQL.
@@ -722,6 +825,20 @@ class InMemoryRepository(GameTrackerRepository):
             int: Number of upserted rows.
             """
         ...
+        rows = _catalog_rows(clean_df)
+        if not rows:
+            return 0
+        columns = ", ".join(_CATALOG_COLUMNS)
+        placeholders = ", ".join(["%s"] * len(_CATALOG_COLUMNS))
+        updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in _CATALOG_COLUMNS if c != "steam_app_id")
+        sql = (  # the names come from constants above, never from user input; all values use %s
+            f"INSERT INTO cleaned_game_catalog ({columns}) VALUES ({placeholders}) "
+            f"ON CONFLICT (steam_app_id) DO UPDATE SET {updates}, ingested_at = now()"
+        )
+        with self._conn.transaction():  # all rows or none
+            with self._conn.cursor() as cur:
+                cur.executemany(sql, rows)  # psycopg 3 sends the rows in pipeline mode: few network round trips
+        return len(rows)
 
 
     def save_quarantined_batch(self, quarantine_df: "pd.DataFrame") -> int:
@@ -733,7 +850,25 @@ class InMemoryRepository(GameTrackerRepository):
             int: Number of inserted quarantine rows.
         """
         ...
-
+        rows = _quarantine_rows(quarantine_df)
+        if not rows:
+            return 0
+        # A row that is already stored (same CSV row number and reason) is skipped, so running the
+        # pipeline twice does not duplicate the quarantine table.
+        sql = """
+            INSERT INTO quarantined_records (raw_row_index, steam_app_id, quarantine_reason, raw_payload)
+            SELECT %s::integer, %s::text, %s::text, %s::jsonb
+            WHERE NOT EXISTS (
+                SELECT 1 FROM quarantined_records
+                WHERE raw_row_index = %s::integer AND quarantine_reason = %s::text
+            )
+        """
+        params = [(index, app_id, reason, Jsonb(payload), index, reason) for index, app_id, reason, payload in rows]
+        with self._conn.transaction():
+            with self._conn.cursor() as cur:
+                cur.executemany(sql, params)
+                inserted = cur.rowcount
+        return inserted if inserted >= 0 else len(rows)
 
     def get_pipeline_db_metrics(self) -> dict[str, int]:
         """
@@ -744,3 +879,5 @@ class InMemoryRepository(GameTrackerRepository):
             dict[str, int]: Row counts per table.
         """
         ...
+        query = " UNION ALL ".join(f"SELECT '{table}', COUNT(*) FROM {table}" for table in _PIPELINE_TABLES)
+        return {table: int(count) for table, count in self._conn.execute(query).fetchall()}
