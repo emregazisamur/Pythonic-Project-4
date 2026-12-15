@@ -621,6 +621,20 @@ class PostgresRepository(GameTrackerRepository):
             int: Number of upserted rows.
         """
         ...
+        rows = _catalog_rows(clean_df)
+        if not rows:
+            return 0
+        columns = ", ".join(_CATALOG_COLUMNS)
+        placeholders = ", ".join(["%s"] * len(_CATALOG_COLUMNS))
+        updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in _CATALOG_COLUMNS if c != "steam_app_id")
+        sql = (
+            f"INSERT INTO cleaned_game_catalog ({columns}) VALUES ({placeholders}) "
+            f"ON CONFLICT (steam_app_id) DO UPDATE SET {updates}, ingested_at = now()"
+        )
+        with self._conn.transaction():
+            with self._conn.cursor() as cur:
+                cur.executemany(sql, rows)
+        return len(rows)
 
     def save_quarantined_batch(self, quarantine_df: "pd.DataFrame") -> int:
         """
@@ -631,6 +645,23 @@ class PostgresRepository(GameTrackerRepository):
             int: Number of inserted quarantine rows.
         """
         ...
+        rows = _quarantine_rows(quarantine_df)
+        if not rows:
+            return 0
+        sql = """
+            INSERT INTO quarantined_records (raw_row_index, steam_app_id, quarantine_reason, raw_payload)
+            SELECT %s::integer, %s::text, %s::text, %s::jsonb
+            WHERE NOT EXISTS (
+                SELECT 1 FROM quarantined_records
+                WHERE raw_row_index = %s::integer AND quarantine_reason = %s::text
+            )
+        """
+        params = [(index, app_id, reason, Jsonb(payload), index, reason) for index, app_id, reason, payload in rows]
+        with self._conn.transaction():
+            with self._conn.cursor() as cur:
+                cur.executemany(sql, params)
+                inserted = cur.rowcount
+        return inserted if inserted >= 0 else len(rows)
 
     def get_pipeline_db_metrics(self) -> dict[str, int]:
         """
@@ -641,6 +672,8 @@ class PostgresRepository(GameTrackerRepository):
             dict[str, int]: Row counts per table.
         """
         ...
+        query = " UNION ALL ".join(f"SELECT '{table}', COUNT(*) FROM {table}" for table in _PIPELINE_TABLES)
+        return {table: int(count) for table, count in self._conn.execute(query).fetchall()}
     
 
 class InMemoryRepository(GameTrackerRepository):
@@ -826,18 +859,9 @@ class InMemoryRepository(GameTrackerRepository):
             """
         ...
         rows = _catalog_rows(clean_df)
-        if not rows:
-            return 0
-        columns = ", ".join(_CATALOG_COLUMNS)
-        placeholders = ", ".join(["%s"] * len(_CATALOG_COLUMNS))
-        updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in _CATALOG_COLUMNS if c != "steam_app_id")
-        sql = (  # the names come from constants above, never from user input; all values use %s
-            f"INSERT INTO cleaned_game_catalog ({columns}) VALUES ({placeholders}) "
-            f"ON CONFLICT (steam_app_id) DO UPDATE SET {updates}, ingested_at = now()"
-        )
-        with self._conn.transaction():  # all rows or none
-            with self._conn.cursor() as cur:
-                cur.executemany(sql, rows)  # psycopg 3 sends the rows in pipeline mode: few network round trips
+        for row in rows:
+            record = dict(zip(_CATALOG_COLUMNS, row))
+            self._catalog[record["steam_app_id"]] = record
         return len(rows)
 
 
@@ -850,25 +874,16 @@ class InMemoryRepository(GameTrackerRepository):
             int: Number of inserted quarantine rows.
         """
         ...
-        rows = _quarantine_rows(quarantine_df)
-        if not rows:
-            return 0
-        # A row that is already stored (same CSV row number and reason) is skipped, so running the
-        # pipeline twice does not duplicate the quarantine table.
-        sql = """
-            INSERT INTO quarantined_records (raw_row_index, steam_app_id, quarantine_reason, raw_payload)
-            SELECT %s::integer, %s::text, %s::text, %s::jsonb
-            WHERE NOT EXISTS (
-                SELECT 1 FROM quarantined_records
-                WHERE raw_row_index = %s::integer AND quarantine_reason = %s::text
-            )
-        """
-        params = [(index, app_id, reason, Jsonb(payload), index, reason) for index, app_id, reason, payload in rows]
-        with self._conn.transaction():
-            with self._conn.cursor() as cur:
-                cur.executemany(sql, params)
-                inserted = cur.rowcount
-        return inserted if inserted >= 0 else len(rows)
+        inserted = 0
+        for index, app_id, reason, payload in _quarantine_rows(quarantine_df):
+            if (index, reason) in self._quarantine:
+                continue
+            self._quarantine[(index, reason)] = {
+                "raw_row_index": index, "steam_app_id": app_id,
+                "quarantine_reason": reason, "raw_payload": payload,
+            }
+            inserted += 1
+        return inserted
 
     def get_pipeline_db_metrics(self) -> dict[str, int]:
         """
@@ -879,5 +894,10 @@ class InMemoryRepository(GameTrackerRepository):
             dict[str, int]: Row counts per table.
         """
         ...
-        query = " UNION ALL ".join(f"SELECT '{table}', COUNT(*) FROM {table}" for table in _PIPELINE_TABLES)
-        return {table: int(count) for table, count in self._conn.execute(query).fetchall()}
+        return {
+            "cleaned_game_catalog": len(self._catalog),
+            "quarantined_records": len(self._quarantine),
+            "games": len(self._games),
+            "price_snapshots": len(self._snapshots),
+            "alerts": len(self._alerts),
+        }
