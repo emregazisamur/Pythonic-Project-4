@@ -1,57 +1,75 @@
 # Module: parquet_loader.py
-# Open task pool: Any team member can implement this bonus module.
-# Purpose: Reads ONLY the required columns and filtered rows from the large cleaned Parquet dataset
-#          without loading the full 154k+ row dataset into memory.
-# Lecture Concepts (Week 12): Slides 21 & 22 (Selective Parquet column projection and predicate pushdown).
+# Purpose: Selective column-pruned and row-filtered Parquet loading utilities via PyArrow.
 
 from pathlib import Path
+from typing import Any
+
 import pandas as pd
+import pyarrow.parquet as pq
 
 
 def load_parquet_slice(
-    parquet_path: Path,
-    columns: list[str],
+    parquet_path: Path | str,
+    columns: list[str] | None = None,
     genres: list[str] | None = None,
     max_price_usd: float | None = None,
+    min_positive_ratio: float | None = None,
+    exclude_playtests: bool = False,
 ) -> pd.DataFrame:
     """
-    Purpose: Loads only the specified columns and matching rows from cleaned_games.parquet using PyArrow filters.
-    Args:
-        parquet_path (Path): Path to data/processed/cleaned_games.parquet.
-        columns (list[str]): Exact subset of columns required by the caller.
-        genres (list[str] | None): Optional list of primary_genre values for row-level pushdown filtering.
-        max_price_usd (float | None): Optional upper bound on price_usd.
-    Returns:
-        pd.DataFrame: Projected and filtered DataFrame slice.
-    Raises:
-        FileNotFoundError: If parquet_path does not exist.
-    Lecture Concept: Week 12 Slide 21 (pd.read_parquet(path, columns=[...], filters=[...])).
+    Loads only requested columns and matching rows directly from a Parquet file
+    using PyArrow column projection and row-group predicate pushdown.
     """
-    ...
+    path = Path(parquet_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Parquet dataset not found: {path}")
+
+    schema_names = set(pq.read_schema(path).names)
+
+    # Ensure filter columns are available if post-filtering is needed
+    requested_cols: list[str] | None = None
+    extra_cols: list[str] = []
+    if columns is not None:
+        requested_cols = [c for c in columns if c in schema_names]
+        if exclude_playtests and "is_playtest_or_demo" in schema_names and "is_playtest_or_demo" not in requested_cols:
+            extra_cols.append("is_playtest_or_demo")
+
+    filters: list[tuple[str, str, Any]] = []
+    if max_price_usd is not None and "price_usd" in schema_names:
+        filters.append(("price_usd", "<=", float(max_price_usd)))
+    if min_positive_ratio is not None and "positive_ratio" in schema_names:
+        filters.append(("positive_ratio", ">=", float(min_positive_ratio)))
+    if genres and "primary_genre" in schema_names:
+        filters.append(("primary_genre", "in", list(genres)))
+
+    read_cols = (requested_cols + extra_cols) if requested_cols is not None else None
+    df = pd.read_parquet(
+        path,
+        columns=read_cols,
+        filters=filters if filters else None,
+        engine="pyarrow",
+    )
+
+    if exclude_playtests and "is_playtest_or_demo" in df.columns:
+        df = df[~df["is_playtest_or_demo"]].copy()
+
+    if requested_cols is not None:
+        df = df[requested_cols]
+
+    return df
 
 
-def compute_genre_coverage_stats(parquet_path: Path, min_measured_samples: int = 20) -> pd.DataFrame:
-    """
-    Purpose: Reads only ['primary_genre', 'avg_playtime_minutes', 'price_usd'] from Parquet and computes
-    total size, valid count, coverage percentage (count / size), median, mean, and eligibility flag.
-    Args:
-        parquet_path (Path): Path to cleaned_games.parquet.
-        min_measured_samples (int): Minimum non-null playtime readings required for reliable mean/median display.
-    Returns:
-        pd.DataFrame: Per-genre summary table with sample coverage and eligibility status.
-    Lecture Concept: Week 12 Slides 23, 24 & 29 (size vs count coverage & minimum sample reporting rule).
-    """
-    ...
+def get_parquet_metadata(parquet_path: Path | str) -> dict[str, Any]:
+    """Reads row count, row-group count, and schema metadata without loading the dataset into RAM."""
+    path = Path(parquet_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Parquet dataset not found: {path}")
 
-
-def benchmark_csv_vs_parquet(raw_csv_path: Path, parquet_path: Path, columns: list[str]) -> dict[str, float]:
-    """
-    Purpose: Compares file size (MB) and read time (ms) between full raw CSV ingestion and selective Parquet reading.
-    Args:
-        raw_csv_path (Path): Path to data/raw/games.csv.
-        parquet_path (Path): Path to data/processed/cleaned_games.parquet.
-        columns (list[str]): Columns to read during the Parquet benchmark.
-    Returns:
-        dict[str, float]: Dictionary with csv_size_mb, parquet_size_mb, csv_read_ms, parquet_read_ms, and speedup_ratio.
-    """
-    ...
+    meta = pq.read_metadata(path)
+    return {
+        "num_rows": meta.num_rows,
+        "num_columns": meta.num_columns,
+        "num_row_groups": meta.num_row_groups,
+        "file_size_mb": round(path.stat().st_size / (1024 * 1024), 2),
+        "columns": list(pq.read_schema(path).names),
+    }
