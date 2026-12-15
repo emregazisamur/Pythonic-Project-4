@@ -172,7 +172,19 @@ def render_pipeline_bonus_tab(
 
     st.subheader("3. Quarantined Dirty Records (Saved Instead of Silent Deletion)")
     if not quarantine_df.empty:
-        st.dataframe(quarantine_df, use_container_width=True, hide_index=True)
+        if "quarantine_reason" in quarantine_df.columns:
+            st.markdown("**Quarantine Reason Breakdown:**")
+            reason_counts = (
+                quarantine_df["quarantine_reason"]
+                .value_counts()
+                .rename_axis("Quarantine Reason")
+                .reset_index(name="Record Count")
+            )
+            st.dataframe(reason_counts, use_container_width=True, hide_index=True)
+
+        st.caption(f"Showing first 100 sample rows out of {len(quarantine_df):,} quarantined records (full dataset saved in data/processed/quarantined_games.csv).")
+        preview_cols = [c for c in ["raw_row_index", "steam_app_id", "AppID", "Name", "Price", "quarantine_reason"] if c in quarantine_df.columns]
+        st.dataframe(quarantine_df[preview_cols].head(100), use_container_width=True, hide_index=True)
     else:
         st.write("No quarantined rows.")
 
